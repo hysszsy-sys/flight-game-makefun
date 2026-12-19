@@ -28,6 +28,7 @@ let ents = [], parts = [], clouds = [];
 for (let i = 0; i < 46; i++) clouds.push({ x: rr(-300, 300), y: rr(2, 64), z: rr(0, 900), r: rr(13, 38) });
 
 const keys = {}; let mouse = null;
+const riderImg = new Image(); riderImg.src = './rider.png';
 addEventListener('keydown', e => {
   keys[e.key.toLowerCase()] = true;
   if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
@@ -255,7 +256,6 @@ function drawSwordRider() {
   const bob = Math.sin(S.t * 2.6) * 4;
   const x = W / 2 + (P.x * 0.18) * 7, y = H * 0.68 + bob - P.pitch * 60;
   ctx.save(); ctx.translate(x, y); ctx.rotate(P.bank * 0.85);
-  // ink + cinnabar speed trail
   const tl = 120 + P.speed * 2.4;
   for (const [col, wdt, dy] of [['rgba(32,42,43,0.30)', 15, 16], ['rgba(200,50,30,0.55)', 7, 20], ['rgba(215,168,73,0.5)', 4, 12]]) {
     const g = ctx.createLinearGradient(0, 0, 0, tl);
@@ -264,37 +264,12 @@ function drawSwordRider() {
     ctx.moveTo(-wdt, dy); ctx.quadraticCurveTo(-wdt * 0.4 + Math.sin(S.t * 7) * 8, tl * 0.6, 0, tl);
     ctx.quadraticCurveTo(wdt * 0.4, tl * 0.6, wdt, dy); ctx.closePath(); ctx.fill();
   }
-  // big moon-white flying sword, seen from behind-above: clear vehicle silhouette
-  const sg = ctx.createLinearGradient(-95, 0, 95, 0);
-  sg.addColorStop(0, '#aebfca'); sg.addColorStop(0.5, '#f7fafc'); sg.addColorStop(1, '#aebfca');
-  ctx.fillStyle = sg; ctx.strokeStyle = '#5d707c'; ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(0, -118); ctx.quadraticCurveTo(17, -40, 13, 34); ctx.lineTo(4, 52); ctx.lineTo(-4, 52);
-  ctx.lineTo(-13, 34); ctx.quadraticCurveTo(-17, -40, 0, -118); ctx.closePath(); ctx.fill(); ctx.stroke();
-  ctx.strokeStyle = 'rgba(93,112,124,0.7)'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(0, -108); ctx.lineTo(0, 46); ctx.stroke();
-  ctx.fillStyle = '#c9a24b'; ctx.fillRect(-30, 50, 60, 9); // guard
-  ctx.fillStyle = '#5a3d2b'; ctx.fillRect(-6, 59, 12, 30); // grip
-  ctx.strokeStyle = '#C8321E'; ctx.lineWidth = 4; ctx.beginPath(); // tassel
-  ctx.moveTo(0, 89); ctx.quadraticCurveTo(Math.sin(S.t * 6) * 14, 118, Math.sin(S.t * 6 + 1) * 20, 148); ctx.stroke();
-  // rider from behind: white cloak, silver hair, purple crystal
-  const flap = Math.sin(S.t * 5.2) * 5;
-  ctx.fillStyle = '#f4f1e8'; ctx.strokeStyle = 'rgba(93,112,124,0.55)'; ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  ctx.moveTo(-21, 44); ctx.quadraticCurveTo(-30 - flap, 2, -17, -34);
-  ctx.quadraticCurveTo(0, -46, 17, -34); ctx.quadraticCurveTo(30 + flap, 2, 21, 44);
-  ctx.quadraticCurveTo(0, 54, -21, 44); ctx.closePath(); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#e3e9ec'; ctx.beginPath(); // silver hair down the back
-  ctx.moveTo(-13, -52); ctx.quadraticCurveTo(0, -64, 13, -52);
-  ctx.quadraticCurveTo(16, -16, 7, 16); ctx.quadraticCurveTo(0, 26, -7, 16);
-  ctx.quadraticCurveTo(-16, -16, -13, -52); ctx.closePath(); ctx.fill();
-  ctx.fillStyle = '#8e6cc8'; ctx.beginPath(); // crystal ornament
-  ctx.moveTo(0, -68); ctx.lineTo(7, -56); ctx.lineTo(0, -46); ctx.lineTo(-7, -56); ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = '#C8321E'; ctx.lineWidth = 5; ctx.beginPath(); // cinnabar sash streaming
-  ctx.moveTo(-14, 6); ctx.quadraticCurveTo(-44, 26 + flap, -58, 66 + flap * 2); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(14, 6); ctx.quadraticCurveTo(44, 26 - flap, 58, 66 - flap * 2); ctx.stroke();
+  if (riderImg.complete && riderImg.naturalWidth) {
+    const h = 400, w = h * riderImg.naturalWidth / riderImg.naturalHeight;
+    ctx.drawImage(riderImg, -w / 2, -h * 0.72, w, h);
+  }
   ctx.restore();
-  if (P.dash > 0) { // speed lines
+  if (P.dash > 0) {
     ctx.strokeStyle = 'rgba(32,42,43,0.35)'; ctx.lineWidth = 2;
     for (let i = 0; i < 26; i++) {
       const a = rnd() * 6.29, r0 = rr(240, 420);
