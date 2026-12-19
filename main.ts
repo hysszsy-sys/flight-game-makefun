@@ -1,3 +1,9 @@
+// Swordflight entrypoint: hands in the ink-wash sword-riding flight game in game/
+// (third-person pseudo-3D canvas, golden rings, near-miss sword intent, a dash that
+// splits cracked mountains) together with the four staged screenshots in screenshots/.
+// The dossier builder below is the kit starter's, kept as handed out; the game code,
+// sprite, screenshots and README in this repository were written for this entry.
+//
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
