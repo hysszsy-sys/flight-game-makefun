@@ -177,22 +177,55 @@ const horizonY = () => H * 0.56 - (0 - (P.y + 9.5)) * (560 / 900);
 function drawPeak(e) {
   const base = project(e.x, 0, e.z), apex = project(e.x, e.h, e.z);
   if (!base || !apex) return;
-  const w = e.w * base.s;
-  const shade = e.tone < 0.35 ? '#7d9795' : e.tone < 0.72 ? '#3d5457' : '#202A2B';
-  ctx.fillStyle = shade; ctx.beginPath();
-  ctx.moveTo(base.x - w, base.y);
-  ctx.lineTo(base.x - w * 0.42, base.y - (base.y - apex.y) * 0.55);
+  const w = e.w * base.s, hh = base.y - apex.y;
+  const tones = e.tone < 0.35 ? ['#8aa5a3', '#6d8a8c'] : e.tone < 0.72 ? ['#4d6468', '#35494d'] : ['#2b3a3c', '#1a2628'];
+  // jagged silhouette: deterministic ridge points from entity seed
+  const pts = [];
+  const n = 7;
+  for (let i = 0; i <= n; i++) {
+    const f = i / n, side = f < 0.5 ? -1 : 1;
+    const jag = Math.sin(e.z * 0.37 + i * 2.9) * 0.14 + Math.sin(e.x + i * 1.7) * 0.08;
+    const px = base.x + (f - 0.5) * 2 * w;
+    const py = base.y - hh * (1 - Math.abs(f - 0.5) * 2) * (0.82 + jag) - (i === 3 || i === 4 ? hh * 0.1 : 0);
+    pts.push([px, Math.min(py, base.y)]);
+  }
+  pts[3] = [apex.x - w * 0.08, apex.y + hh * 0.06];
+  pts[4] = [apex.x + w * 0.05, apex.y];
+  const g = ctx.createLinearGradient(0, apex.y, 0, base.y);
+  g.addColorStop(0, tones[0]); g.addColorStop(1, tones[1]);
+  ctx.fillStyle = g; ctx.beginPath();
+  ctx.moveTo(pts[0][0], base.y);
+  for (const [px, py] of pts) ctx.lineTo(px, py);
+  ctx.lineTo(pts[n][0], base.y); ctx.closePath(); ctx.fill();
+  // sunlit right face
+  ctx.fillStyle = 'rgba(239,233,218,0.16)'; ctx.beginPath();
+  ctx.moveTo(apex.x, apex.y);
+  for (let i = 4; i <= n; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.lineTo(base.x + w * 0.1, base.y); ctx.closePath(); ctx.fill();
+  // snow / mist cap
+  ctx.fillStyle = 'rgba(250,247,238,0.85)'; ctx.beginPath();
+  ctx.moveTo(apex.x - w * 0.16, apex.y + hh * 0.17);
   ctx.lineTo(apex.x, apex.y);
-  ctx.lineTo(base.x + w * 0.38, base.y - (base.y - apex.y) * 0.62);
-  ctx.lineTo(base.x + w, base.y); ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = 'rgba(239,233,218,0.5)'; ctx.lineWidth = Math.max(1, base.s * 0.35);
-  ctx.beginPath(); ctx.moveTo(apex.x, apex.y);
-  ctx.lineTo(base.x + w * 0.38, base.y - (base.y - apex.y) * 0.62); ctx.stroke();
-  // ink wash strokes
-  ctx.strokeStyle = 'rgba(32,42,43,0.28)'; ctx.lineWidth = Math.max(1, base.s * 0.8);
-  for (let i = 1; i <= 2; i++) { ctx.beginPath();
-    ctx.moveTo(base.x - w * 0.3 + i * w * 0.18, base.y - (base.y - apex.y) * (0.25 + i * 0.16));
-    ctx.lineTo(base.x + w * 0.05 + i * w * 0.14, base.y - (base.y - apex.y) * (0.32 + i * 0.16)); ctx.stroke(); }
+  ctx.lineTo(apex.x + w * 0.15, apex.y + hh * 0.15);
+  ctx.lineTo(apex.x + w * 0.05, apex.y + hh * 0.21);
+  ctx.lineTo(apex.x - w * 0.04, apex.y + hh * 0.19);
+  ctx.closePath(); ctx.fill();
+  // ink texture strokes (cunfa) down the slopes
+  ctx.strokeStyle = 'rgba(20,30,32,0.30)'; ctx.lineWidth = Math.max(1, base.s * 0.7);
+  for (let i = 0; i < 5; i++) {
+    const f = 0.18 + i * 0.16, sx = base.x + (f - 0.5) * 1.5 * w;
+    const sy = base.y - hh * (0.55 - Math.abs(f - 0.5) * 0.7);
+    ctx.beginPath(); ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(sx + w * 0.06, sy + hh * 0.12, sx + w * 0.02, sy + hh * 0.24); ctx.stroke();
+  }
+  // pine specks near the base
+  ctx.fillStyle = 'rgba(26,38,40,0.55)';
+  for (let i = 0; i < 6; i++) {
+    const px = base.x + Math.sin(e.z + i * 3.1) * w * 0.62;
+    const py = base.y - hh * (0.05 + (Math.sin(i * 7.3 + e.x) * 0.5 + 0.5) * 0.16);
+    const r = Math.max(1.2, base.s * 1.1);
+    ctx.beginPath(); ctx.moveTo(px, py - r * 2.2); ctx.lineTo(px - r, py); ctx.lineTo(px + r, py); ctx.closePath(); ctx.fill();
+  }
 }
 function drawSplit(e) {
   const open = e.open || 0;
