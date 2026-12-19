@@ -1,450 +1,764 @@
-// Swordflight 御剑夜行 — third-person chase-view flight on a flying sword.
-// Core loop: thread golden calligraphy rings and graze peaks/water to build Sword Intent;
-// at full intent, dash to split a cracked mountain in two and fly through the gap.
-// Pseudo-3D canvas projection, ink-wash palette, procedural audio, no assets.
-import { sfx, wind } from './audio.js';
+// Swordflight — a third-person pseudo-3D sword-riding flight game.
+// Ink-wash mountains, golden rings, near-miss sword intent, and a dash
+// that splits a cracked mountain in two. Canvas 2D, no libraries.
+import { GameAudio } from './audio.js';
 
-const cv = document.getElementById('game'), ctx = cv.getContext('2d');
 const W = 1280, H = 720;
-let scale = 1, ox = 0, oy = 0;
-function resize() {
-  cv.width = innerWidth * devicePixelRatio; cv.height = innerHeight * devicePixelRatio;
-  scale = Math.min(cv.width / W, cv.height / H);
-  ox = (cv.width - W * scale) / 2; oy = (cv.height - H * scale) / 2;
-}
-addEventListener('resize', resize); resize();
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = W; canvas.height = H;
+
+const PAPER = '#EFE9DA', FAR = '#91A6A5', INK = '#202A2B';
+const GOLD = '#D7A849', VERMILION = '#C8321E', MIST = '#F7F2E4';
 
 const params = new URLSearchParams(location.search);
-let seed = +(params.get('seed') || 7);
-const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
-const rr = (a, b) => a + rnd() * (b - a);
+const shotMode = params.get('shot'); // 1..4 scripted screenshot scenes
+let seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+function rand() { // mulberry32, deterministic worlds per seed
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
 
-// world: x right, y up (0 = water), z ahead. Player flies toward +z.
-const S = { mode: 'title', t: 0, score: 0, best: +(localStorage.swordflightBest || 0),
-  combo: 0, comboT: 0, intent: 0, shake: 0, freeze: 0, flash: 0, msg: '', msgT: 0, splits: 0, rings: 0 };
-const P = { x: 0, y: 26, z: 0, vx: 0, vy: 0, bank: 0, pitch: 0, dash: 0, inv: 0, speed: 46 };
-let ents = [], parts = [], clouds = [];
-for (let i = 0; i < 46; i++) clouds.push({ x: rr(-300, 300), y: rr(2, 64), z: rr(0, 900), r: rr(13, 38) });
+const rider = new Image();
+rider.src = './rider.png';
 
-const keys = {}; let mouse = null;
-const riderImg = new Image(); riderImg.src = './rider.png';
-addEventListener('keydown', e => {
-  keys[e.key.toLowerCase()] = true;
-  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
-  if ((e.key === 'Enter' || e.key === ' ') && S.mode !== 'play') start();
-  if (e.key.toLowerCase() === 'p') S.mode = S.mode === 'play' ? 'pause' : S.mode === 'pause' ? 'play' : S.mode;
-});
-addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
-cv.addEventListener('pointermove', e => mouse = { x: (e.clientX * devicePixelRatio - ox) / scale, y: (e.clientY * devicePixelRatio - oy) / scale });
-cv.addEventListener('pointerdown', () => { if (S.mode !== 'play') start(); else dash(); });
+// ---------------------------------------------------------------- state
+const S = {
+  mode: 'title', // title | play | pause | over
+  t: 0, dist: 0, timeLeft: 120,
+  px: 0, py: 46, vx: 0, vy: 0, // player lateral / altitude (metres)
+  speed: 42, baseSpeed: 42, heading: 0,
+  score: 0, combo: 0, bestCombo: 0, rings: 0, splits: 0, orbs: 0,
+  intent: 0, dashT: 0, dashCD: 0, empowered: false,
+  shake: 0, hitstop: 0, flash: 0, slashT: 0, hurtT: 0,
+  entities: [], particles: [], popups: [], spawnedTo: 0, gateCount: 0,
+  message: '', messageT: 0,
+};
+const keys = new Set();
+const mouse = { x: W / 2, y: H / 2, active: false };
+const audio = new GameAudio();
 
-// ---- course generation: rings, side peaks, orbs, split-mountains, a stone bridge ----
-let nextZ = 0, courseIdx = 0;
-function gen(toZ) {
-  while (nextZ < toZ) {
-    const z = nextZ, kind = courseIdx % 9;
-    if (kind === 4 && z > 500) { // split-mountain gate
-      ents.push({ type: 'split', x: rr(-14, 14), y: 0, z, w: 62, h: 74, open: 0, done: false });
-      nextZ += 210;
-    } else if (kind === 7 && z > 900) { // stone bridge over water, ring beneath arch
-      ents.push({ type: 'bridge', x: 0, y: 0, z, done: false });
-      ents.push({ type: 'ring', x: 0, y: 13, z: z + 4, r: 11, done: false });
-      nextZ += 190;
-    } else {
-      const x = rr(-34, 34), y = rr(12, 44);
-      ents.push({ type: 'ring', x, y, z, r: 11, done: false });
-      if (rnd() < 0.7) for (let i = 1; i <= 4; i++)
-        ents.push({ type: 'orb', x: x + i * rr(-3, 3), y: y + Math.sin(i) * 3, z: z + i * 16, done: false });
-      nextZ += rr(120, 175);
+function reset() {
+  seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+  Object.assign(S, {
+    mode: 'play', t: 0, dist: 0, timeLeft: 120, px: 0, py: 46, vx: 0, vy: 0,
+    speed: 42, heading: 0, score: 0, combo: 0, bestCombo: 0, rings: 0,
+    splits: 0, orbs: 0, intent: 0, dashT: 0, dashCD: 0, empowered: false,
+    shake: 0, hitstop: 0, flash: 0, slashT: 0, hurtT: 0,
+    entities: [], particles: [], popups: [], spawnedTo: 0, gateCount: 0,
+    message: '', messageT: 0,
+  });
+  spawnAhead();
+}
+
+// ------------------------------------------------------------- world gen
+// Entities live at absolute distances; the player flies +dist forever.
+function spawnAhead() {
+  while (S.spawnedTo < S.dist + 1500) {
+    const z = S.spawnedTo + 90 + rand() * 70;
+    S.spawnedTo = z;
+    const roll = rand();
+    if (z > 700 && Math.floor(z / 950) > S.gateCount) {
+      S.gateCount = Math.floor(z / 950);
+      S.entities.push({ kind: 'gate', z, x: (rand() - 0.5) * 30, h: 120, w: 78, split: 0, passed: false, seed: rand() * 10 });
+      continue;
     }
-    // flanking ink peaks (graze targets / soft hazards)
-    for (const side of [-1, 1]) if (rnd() < 0.85)
-      ents.push({ type: 'peak', x: side * rr(52, 120), y: 0, z: z + rr(-30, 60),
-        w: rr(38, 78), h: rr(34, 86), tone: rnd(), grazed: false });
-    courseIdx++;
+    if (roll < 0.42) { // golden ring, sometimes a short chain
+      const cx = (rand() - 0.5) * 110, cy = 26 + rand() * 62;
+      const n = rand() < 0.35 ? 3 : 1;
+      for (let i = 0; i < n; i++) {
+        S.entities.push({ kind: 'ring', z: z + i * 55, x: cx + Math.sin(i * 1.2) * 14, y: cy + Math.cos(i * 1.2) * 8, r: 15, passed: false });
+      }
+      S.spawnedTo = z + n * 55;
+    } else if (roll < 0.58) { // spirit orbs in an arc
+      const cx = (rand() - 0.5) * 120, cy = 24 + rand() * 60;
+      for (let i = 0; i < 5; i++) {
+        S.entities.push({ kind: 'orb', z: z + i * 26, x: cx + Math.sin(i / 4 * Math.PI) * 18, y: cy + Math.sin(i / 4 * Math.PI) * 10, passed: false });
+      }
+      S.spawnedTo = z + 130;
+    } else if (roll < 0.86) { // ink peak to skim or avoid
+      const side = rand() < 0.5 ? -1 : 1;
+      S.entities.push({ kind: 'peak', z, x: side * (18 + rand() * 62), h: 42 + rand() * 58, w: 30 + rand() * 26, passed: false, seed: rand() * 10 });
+      if (rand() < 0.45) {
+        S.entities.push({ kind: 'peak', z: z + 40, x: -side * (30 + rand() * 55), h: 36 + rand() * 52, w: 26 + rand() * 24, passed: false, seed: rand() * 10 });
+      }
+    } else { // stone bridge across the valley
+      S.entities.push({ kind: 'bridge', z, y: 30 + rand() * 26, passed: false, seed: rand() * 10 });
+    }
+  }
+  S.entities = S.entities.filter(e => e.z > S.dist - 160);
+}
+
+// -------------------------------------------------------------- gameplay
+function popup(text, color = GOLD, big = false) {
+  S.popups.push({ text, color, big, t: 0, x: W / 2 + (rand() - 0.5) * 120, y: H * 0.38 });
+}
+function say(text) { S.message = text; S.messageT = 2.6; }
+function burst(x, y, color, n = 22, power = 260) {
+  for (let i = 0; i < n; i++) {
+    const a = rand() * Math.PI * 2, v = (0.3 + rand() * 0.7) * power;
+    S.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, t: 0, life: 0.5 + rand() * 0.7, color, r: 1.5 + rand() * 3 });
   }
 }
-function start() {
-  Object.assign(S, { mode: 'play', t: 0, score: 0, combo: 0, intent: 35, splits: 0, rings: 0, msg: '', freeze: 0 });
-  Object.assign(P, { x: 0, y: 26, z: 0, vx: 0, vy: 0, bank: 0, dash: 0, inv: 0, speed: 46 });
-  ents = []; parts = []; nextZ = 190; courseIdx = 0; gen(1400);
-  sfx.start();
+function addScore(base, label, color) {
+  S.combo += 1;
+  S.bestCombo = Math.max(S.bestCombo, S.combo);
+  const pts = base * (1 + Math.floor(S.combo / 5));
+  S.score += pts;
+  popup(`${label} +${pts}`, color);
 }
-function dash() {
-  if (S.mode !== 'play' || P.dash > 0) return;
-  P.dash = 0.55; sfx.dash();
+function gainIntent(n) {
+  const was = S.intent;
+  S.intent = clamp(S.intent + n, 0, 100);
+  if (was < 100 && S.intent >= 100) { say('SWORD INTENT FULL — SPACE TO DASH'); audio.shing(); }
 }
-function say(m) { S.msg = m; S.msgT = 2.2; }
-function burst(x, y, z, color, n = 22, spd = 26) {
-  for (let i = 0; i < n; i++) parts.push({ x, y, z, vx: rr(-spd, spd), vy: rr(-spd * 0.7, spd),
-    vz: rr(-14, 14), life: rr(0.4, 1.1), color, r: rr(0.5, 1.6) });
+function softCrash() {
+  if (S.hurtT > 0) return;
+  S.hurtT = 0.9; S.shake = Math.max(S.shake, 9);
+  S.combo = 0; S.speed = Math.max(20, S.speed * 0.45);
+  S.intent = Math.max(0, S.intent - 18);
+  popup('GRAZED!', VERMILION);
+  burst(W / 2, H * 0.58, VERMILION, 18, 200);
+  audio.thud();
 }
-function addIntent(v) {
-  const was = S.intent; S.intent = clamp(S.intent + v, 0, 100);
-  if (was < 100 && S.intent >= 100) { sfx.full(); say('剑意满 · SPACE 一剑开山'); }
+function tryDash() {
+  if (S.mode !== 'play' || S.dashCD > 0) return;
+  S.dashT = 0.85; S.dashCD = 1.15; S.slashT = 0.4;
+  S.empowered = S.intent >= 100;
+  if (S.empowered) say('ONE SWORD — SPLIT THE MOUNTAIN');
+  audio.dash();
+}
+
+function crossEntity(e) {
+  // Called the frame the player passes the entity's distance plane.
+  if (e.kind === 'ring') {
+    const d = Math.hypot(S.px - e.x, S.py - e.y);
+    if (d < e.r) {
+      S.rings++; gainIntent(16); addScore(100, 'RING', GOLD);
+      burst(W / 2, H * 0.52, GOLD, 26, 300); audio.ring(S.combo);
+      S.timeLeft = Math.min(150, S.timeLeft + 1.5);
+    } else if (d < e.r * 1.7) {
+      popup('SO CLOSE', MIST);
+    }
+  } else if (e.kind === 'orb') {
+    if (Math.hypot(S.px - e.x, S.py - e.y) < 11) {
+      S.orbs++; gainIntent(6); S.score += 25;
+      burst(W / 2, H * 0.55, '#BFE3D8', 12, 180); audio.orb();
+    }
+  } else if (e.kind === 'peak') {
+    const dx = Math.abs(S.px - e.x);
+    if (dx < e.w * 0.52 && S.py < e.h) {
+      softCrash();
+    } else if (dx < e.w * 0.95 && S.py < e.h + 14) {
+      gainIntent(13); addScore(60, 'NEAR MISS', '#BFE3D8'); audio.nearMiss();
+    }
+  } else if (e.kind === 'bridge') {
+    if (Math.abs(S.py - e.y) < 6) softCrash();
+    else if (S.py < e.y) { gainIntent(8); addScore(50, 'UNDER THE BRIDGE', '#BFE3D8'); }
+  } else if (e.kind === 'gate') {
+    const dx = Math.abs(S.px - e.x);
+    if (S.empowered && S.dashT > 0 && dx < e.w * 0.8 && S.py < e.h + 20) {
+      e.split = 0.0001; S.splits++; S.intent = 0; S.empowered = false;
+      S.hitstop = 0.11; S.shake = 16; S.flash = 0.85; S.slashT = 0.7;
+      addScore(600, 'MOUNTAIN SPLIT', GOLD);
+      burst(W / 2, H * 0.5, GOLD, 60, 520);
+      burst(W / 2, H * 0.5, MIST, 40, 380);
+      audio.splitBoom();
+      say('THE MOUNTAIN OPENS');
+    } else if (dx < e.w * 0.5 && S.py < e.h) {
+      softCrash();
+      if (S.intent >= 100) say('DASH WITH SPACE TO SPLIT IT');
+    } else {
+      popup('OVER THE CRACKED PEAK', MIST);
+    }
+  }
 }
 
 function update(dt) {
-  S.t += dt; S.msgT -= dt;
-  if (S.freeze > 0) { S.freeze -= dt; return; }
-  if (S.mode !== 'play') { wind(0.15, false); return; }
-  const ax = (keys.arrowright || keys.d ? 1 : 0) - (keys.arrowleft || keys.a ? 1 : 0);
-  const ay = (keys.arrowup || keys.w ? 1 : 0) - (keys.arrowdown || keys.s ? 1 : 0);
-  if (ax || ay) { P.vx += ax * 150 * dt; P.vy += ay * 120 * dt; mouse = null; }
-  else if (mouse) {
-    const tx = (mouse.x / W - 0.5) * 92, ty = 30 - (mouse.y / H - 0.5) * 62;
-    P.vx += (tx - P.x) * 3.4 * dt * 4; P.vy += (ty - P.y) * 3.4 * dt * 4;
-  }
-  if (keys[' '] || keys.shift) dash();
-  P.vx *= Math.pow(0.002, dt); P.vy *= Math.pow(0.002, dt);
-  P.x = clamp(P.x + P.vx * dt, -52, 52);
-  P.y = clamp(P.y + P.vy * dt, 5, 58);
-  P.bank += (clamp(-P.vx / 46, -0.62, 0.62) - P.bank) * Math.min(1, dt * 7);
-  P.pitch += (clamp(P.vy / 60, -0.4, 0.4) - P.pitch) * Math.min(1, dt * 7);
-  P.dash = Math.max(0, P.dash - dt); P.inv = Math.max(0, P.inv - dt);
-  const targetSpeed = 46 + Math.min(30, P.z / 260) + (P.dash > 0 ? 58 : 0);
-  P.speed += (targetSpeed - P.speed) * Math.min(1, dt * 2.2);
-  const prevZ = P.z; P.z += P.speed * dt;
-  S.score += P.speed * dt * 0.35 * (P.dash > 0 ? 2 : 1);
-  if (S.comboT > 0) { S.comboT -= dt; if (S.comboT <= 0) S.combo = 0; }
-  gen(P.z + 1500);
-  wind(clamp((P.speed - 40) / 80, 0, 1), true);
+  S.t += dt;
+  if (S.mode !== 'play') return;
+  if (S.hitstop > 0) { S.hitstop -= dt; return; } // freeze-frame on split
 
-  for (const e of ents) {
-    if (e.z < prevZ - 6 || e.z > P.z + 40) {
-      if (e.type === 'split' && e.open > 0 && e.open < 1) e.open = Math.min(1, e.open + dt * 1.5);
-      continue;
-    }
-    const dx = P.x - e.x, dy = P.y - e.y;
-    if (e.type === 'ring' && prevZ < e.z && P.z >= e.z) {
-      e.done = true;
-      if (Math.hypot(dx, dy) < e.r * 1.3) { // forgiving ring check
-        S.combo++; S.comboT = 4; S.rings++;
-        S.score += 60 + S.combo * 15; addIntent(13); sfx.ring(S.combo);
-        burst(e.x, e.y, e.z, '#D7A849', 26, 18);
-        if (S.combo >= 3) say(`连环 x${S.combo}`);
-      } else { S.combo = 0; say('错过金环'); }
-    }
-    if (e.type === 'orb' && Math.abs(P.z - e.z) < 7 && Math.hypot(dx, dy) < 8) {
-      e.done = true; S.score += 12; addIntent(2.5); sfx.orb(); burst(e.x, e.y, e.z, '#f5d67b', 8, 10);
-    }
-    if (e.type === 'peak' && Math.abs(P.z - e.z) < 16) {
-      const surf = e.h * (1 - Math.abs(dx) / (e.w * 0.62));
-      if (surf > 0 && P.y < surf - 2 && P.inv <= 0) { // soft hit: lose speed+combo, quick recovery
-        P.inv = 1.4; P.speed *= 0.45; S.combo = 0; S.shake = 12; S.flash = 0.2; sfx.hit();
-        burst(P.x, P.y, P.z + 6, '#202A2B', 24, 22); say('擦山 · 减速');
-        P.y = surf + 4; P.vy = Math.abs(P.vy) + 12;
-      } else if (!e.grazed && surf > 0 && P.y < surf + 9 && P.y >= surf - 2) {
-        e.grazed = true; addIntent(9); S.score += 40; sfx.graze(); say('掠险 +剑意');
-        burst(P.x, P.y - 2, P.z + 4, '#91A6A5', 14, 16);
-      }
-    }
-    if (e.type === 'split' && prevZ < e.z - 26 && P.z >= e.z - 26 && !e.done) {
-      if (S.intent >= 100 && P.dash > 0 && Math.abs(dx) < 30) {
-        e.done = true; e.open = 0.001; S.intent = 0; S.splits++;
-        S.score += 500; S.freeze = 0.07; S.shake = 16; sfx.split(); say('一 剑 开 山');
-        burst(e.x, 34, e.z, '#D7A849', 60, 44); burst(e.x, 30, e.z, '#202A2B', 50, 38);
-      } else if (Math.abs(dx) < e.w * 0.4 && P.y < e.h - 6) {
-        e.done = true; P.inv = 1.4; P.speed *= 0.4; S.combo = 0; S.shake = 14; sfx.hit();
-        say(S.intent >= 100 ? '需冲刺破山' : '剑意未满 · 绕行或攒意');
-        P.x = e.x + (dx >= 0 ? e.w * 0.55 : -e.w * 0.55);
-      } else e.done = true;
-    }
-    if (e.type === 'split' && e.open > 0 && e.open < 1) e.open = Math.min(1, e.open + dt * 1.5);
+  S.timeLeft -= dt;
+  if (S.timeLeft <= 0) {
+    S.timeLeft = 0; S.mode = 'over'; audio.fanfare(); audio.setWind(0.1, false);
+    return;
   }
-  ents = ents.filter(e => e.z > P.z - 90);
-  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.vy -= 22 * dt; p.life -= dt; }
-  parts = parts.filter(p => p.life > 0);
-  for (const c of clouds) if (c.z < P.z - 60) { c.z = P.z + rr(700, 1100); c.x = rr(-300, 300); c.y = rr(2, 64); }
-  S.shake = Math.max(0, S.shake - dt * 46); S.flash = Math.max(0, S.flash - dt);
-  if (P.z > 5200 && S.mode === 'play') { // ~2 minute run ends in triumph, then endless
-    S.best = Math.max(S.best, Math.floor(S.score)); localStorage.swordflightBest = S.best;
+
+  // Steering: keys accelerate, mouse pulls toward the pointer offset.
+  const ax = (keys.has('right') ? 1 : 0) - (keys.has('left') ? 1 : 0);
+  const ay = (keys.has('up') ? 1 : 0) - (keys.has('down') ? 1 : 0);
+  S.vx += ax * 150 * dt; S.vy += ay * 125 * dt;
+  if (mouse.active && !shotMode) {
+    S.vx += clamp((mouse.x - W / 2) / 26, -46, 46) * dt * 3.2;
+    S.vy += clamp((H * 0.55 - mouse.y) / 22, -40, 40) * dt * 3.2;
+  }
+  if (shotMode) autopilot(dt);
+  S.vx *= Math.pow(0.12, dt); S.vy *= Math.pow(0.12, dt);
+  S.px = clamp(S.px + S.vx * dt, -95, 95);
+  S.py = clamp(S.py + S.vy * dt, 8, 118);
+  S.heading = ((S.heading + S.vx * dt * 0.55) % 360 + 360) % 360;
+
+  S.dashCD = Math.max(0, S.dashCD - dt);
+  const dashing = S.dashT > 0;
+  if (dashing) S.dashT -= dt;
+  const target = dashing ? 118 : S.baseSpeed + Math.min(26, S.dist / 220);
+  S.speed = lerp(S.speed, target, 1 - Math.pow(dashing ? 0.001 : 0.25, dt));
+  const prevDist = S.dist;
+  S.dist += S.speed * dt;
+  spawnAhead();
+
+  for (const e of S.entities) {
+    if (!e.passed && prevDist < e.z && S.dist >= e.z) { e.passed = true; crossEntity(e); }
+    if (e.kind === 'gate' && e.split > 0 && e.split < 1) e.split = Math.min(1, e.split + dt * 0.55);
+  }
+
+  S.shake = Math.max(0, S.shake - dt * 42);
+  S.flash = Math.max(0, S.flash - dt * 2.4);
+  S.slashT = Math.max(0, S.slashT - dt);
+  S.hurtT = Math.max(0, S.hurtT - dt);
+  S.messageT = Math.max(0, S.messageT - dt);
+  for (const p of S.particles) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; }
+  S.particles = S.particles.filter(p => p.t < p.life);
+  for (const p of S.popups) { p.t += dt; p.y -= 42 * dt; }
+  S.popups = S.popups.filter(p => p.t < 1.5);
+  audio.setWind(clamp((S.speed - 30) / 90, 0, 1), dashing);
+}
+
+// Screenshot autopilot: steer at the nearest ring/orb ahead.
+function autopilot(dt) {
+  let best = null, bestDz = 1e9;
+  for (const e of S.entities) {
+    if ((e.kind === 'ring' || e.kind === 'orb') && e.z > S.dist && e.z - S.dist < bestDz) {
+      best = e; bestDz = e.z - S.dist;
+    }
+  }
+  if (best) {
+    S.vx += clamp((best.x - S.px) * 2.4, -70, 70) * dt * 4;
+    S.vy += clamp((best.y - S.py) * 2.4, -60, 60) * dt * 4;
   }
 }
 
-// ---- projection: camera behind/above the sword, FOV widens while dashing ----
+// ---------------------------------------------------------------- render
 function project(x, y, z) {
-  const dz = z - P.z + 26;
-  if (dz < 4) return null;
-  const fov = P.dash > 0 ? 1.32 : 1; // wider FOV feel on dash
-  const s = (560 * fov) / dz;
-  const camX = P.x * 0.82, camY = P.y + 9.5;
-  return { x: W / 2 + (x - camX) * s, y: H * 0.56 - (y - camY) * s, s, dz };
+  const dz = Math.max(6, z - S.dist);
+  const fov = S.dashT > 0 ? 690 : 540; // dash widens the lens
+  const s = fov / dz;
+  return { x: W / 2 + (x - S.px) * s, y: H * 0.56 + (S.py - y) * s, s, dz };
 }
-const horizonY = () => H * 0.56 - (0 - (P.y + 9.5)) * (560 / 900);
 
-function drawPeak(e) {
-  const base = project(e.x, 0, e.z), apex = project(e.x, e.h, e.z);
-  if (!base || !apex) return;
-  const w = e.w * base.s, hh = base.y - apex.y;
-  const tones = e.tone < 0.35 ? ['#8aa5a3', '#6d8a8c'] : e.tone < 0.72 ? ['#4d6468', '#35494d'] : ['#2b3a3c', '#1a2628'];
-  // jagged silhouette: deterministic ridge points from entity seed
-  const pts = [];
-  const n = 7;
-  for (let i = 0; i <= n; i++) {
-    const f = i / n, side = f < 0.5 ? -1 : 1;
-    const jag = Math.sin(e.z * 0.37 + i * 2.9) * 0.14 + Math.sin(e.x + i * 1.7) * 0.08;
-    const px = base.x + (f - 0.5) * 2 * w;
-    const py = base.y - hh * (1 - Math.abs(f - 0.5) * 2) * (0.82 + jag) - (i === 3 || i === 4 ? hh * 0.1 : 0);
-    pts.push([px, Math.min(py, base.y)]);
+function ridge(baseY, amp, color, parallax, jag) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(-40, H + 40);
+  for (let x = -40; x <= W + 40; x += 26) {
+    const u = (x + S.dist * parallax + S.px * parallax * 6) * 0.004;
+    const y = baseY
+      - Math.abs(Math.sin(u * 2.1 + jag)) * amp
+      - Math.abs(Math.sin(u * 5.7 + jag * 2)) * amp * 0.38
+      - Math.sin(u * 13.3) * amp * 0.1;
+    ctx.lineTo(x, y);
   }
-  pts[3] = [apex.x - w * 0.08, apex.y + hh * 0.06];
-  pts[4] = [apex.x + w * 0.05, apex.y];
-  const g = ctx.createLinearGradient(0, apex.y, 0, base.y);
-  g.addColorStop(0, tones[0]); g.addColorStop(1, tones[1]);
-  ctx.fillStyle = g; ctx.beginPath();
-  ctx.moveTo(pts[0][0], base.y);
-  for (const [px, py] of pts) ctx.lineTo(px, py);
-  ctx.lineTo(pts[n][0], base.y); ctx.closePath(); ctx.fill();
-  // sunlit right face
-  ctx.fillStyle = 'rgba(239,233,218,0.16)'; ctx.beginPath();
-  ctx.moveTo(apex.x, apex.y);
-  for (let i = 4; i <= n; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-  ctx.lineTo(base.x + w * 0.1, base.y); ctx.closePath(); ctx.fill();
-  // snow / mist cap
-  ctx.fillStyle = 'rgba(250,247,238,0.85)'; ctx.beginPath();
-  ctx.moveTo(apex.x - w * 0.16, apex.y + hh * 0.17);
-  ctx.lineTo(apex.x, apex.y);
-  ctx.lineTo(apex.x + w * 0.15, apex.y + hh * 0.15);
-  ctx.lineTo(apex.x + w * 0.05, apex.y + hh * 0.21);
-  ctx.lineTo(apex.x - w * 0.04, apex.y + hh * 0.19);
+  ctx.lineTo(W + 40, H + 40);
   ctx.closePath(); ctx.fill();
-  // ink texture strokes (cunfa) down the slopes
-  ctx.strokeStyle = 'rgba(20,30,32,0.30)'; ctx.lineWidth = Math.max(1, base.s * 0.7);
-  for (let i = 0; i < 5; i++) {
-    const f = 0.18 + i * 0.16, sx = base.x + (f - 0.5) * 1.5 * w;
-    const sy = base.y - hh * (0.55 - Math.abs(f - 0.5) * 0.7);
-    ctx.beginPath(); ctx.moveTo(sx, sy);
-    ctx.quadraticCurveTo(sx + w * 0.06, sy + hh * 0.12, sx + w * 0.02, sy + hh * 0.24); ctx.stroke();
-  }
-  // pine specks near the base
-  ctx.fillStyle = 'rgba(26,38,40,0.55)';
-  for (let i = 0; i < 6; i++) {
-    const px = base.x + Math.sin(e.z + i * 3.1) * w * 0.62;
-    const py = base.y - hh * (0.05 + (Math.sin(i * 7.3 + e.x) * 0.5 + 0.5) * 0.16);
-    const r = Math.max(1.2, base.s * 1.1);
-    ctx.beginPath(); ctx.moveTo(px, py - r * 2.2); ctx.lineTo(px - r, py); ctx.lineTo(px + r, py); ctx.closePath(); ctx.fill();
-  }
 }
-function drawSplit(e) {
-  const open = e.open || 0;
-  for (const side of [-1, 1]) {
-    const cx = e.x + side * (e.w * 0.26 + open * 30);
-    const base = project(cx, 0, e.z), apex = project(e.x + side * (4 + open * 34), e.h, e.z);
-    if (!base || !apex) continue;
-    ctx.fillStyle = '#202A2B'; ctx.beginPath();
-    ctx.moveTo(base.x - e.w * 0.55 * base.s, base.y);
-    ctx.lineTo(apex.x, apex.y);
-    ctx.lineTo(base.x + e.w * 0.55 * base.s, base.y);
-    ctx.closePath(); ctx.fill();
-    ctx.strokeStyle = 'rgba(239,233,218,0.45)'; ctx.lineWidth = Math.max(1, base.s * 0.4);
-    ctx.beginPath(); ctx.moveTo(apex.x, apex.y); ctx.lineTo(base.x + side * e.w * 0.2 * base.s, base.y); ctx.stroke();
-  }
-  if (open === 0) { // golden crack down the middle: this one can be split
-    const top = project(e.x, e.h, e.z), bot = project(e.x, 0, e.z);
-    if (top && bot) {
-      ctx.strokeStyle = '#D7A849'; ctx.lineWidth = Math.max(2, top.s * 1.1);
-      ctx.shadowColor = 'rgba(215,168,73,0.9)'; ctx.shadowBlur = 12;
-      ctx.beginPath(); ctx.moveTo(top.x, top.y);
-      for (let i = 1; i <= 5; i++) ctx.lineTo(
-        top.x + Math.sin(i * 2.4) * 9 * top.s, top.y + (bot.y - top.y) * i / 5);
-      ctx.stroke(); ctx.shadowBlur = 0;
-      const lbl = project(e.x, e.h + 9, e.z);
-      if (lbl && lbl.dz < 420) text('可 劈 之 山', lbl.x, lbl.y, clamp(lbl.s * 7, 13, 30), '#8a6a1f');
+
+function drawPeak(e, splitAmt = 0) {
+  const base = project(e.x, 0, e.z);
+  const top = project(e.x, e.h, e.z);
+  const halfW = e.w * base.s;
+  if (base.x < -halfW * 2 || base.x > W + halfW * 2) return;
+  const halves = splitAmt > 0 ? [-1, 1] : [0];
+  for (const side of halves) {
+    const off = side * splitAmt * halfW * 0.85;
+    const lean = Math.sin(e.seed * 7) * halfW * 0.16;
+    const apexX = top.x + lean + off + side * splitAmt * 26;
+    const apexY = top.y + splitAmt * 34;
+    const leftX = base.x - halfW + off, rightX = base.x + halfW + off;
+    const groundY = Math.min(H + 60, base.y + 130 * base.s);
+    ctx.beginPath();
+    if (side === 0) {
+      ctx.moveTo(leftX, groundY);
+      ctx.lineTo(apexX - halfW * 0.34, lerp(apexY, groundY, 0.45));
+      ctx.lineTo(apexX, apexY);
+      ctx.lineTo(apexX + halfW * 0.4, lerp(apexY, groundY, 0.52));
+      ctx.lineTo(rightX, groundY);
+    } else if (side < 0) {
+      ctx.moveTo(leftX, groundY);
+      ctx.lineTo(apexX - halfW * 0.3, lerp(apexY, groundY, 0.45));
+      ctx.lineTo(apexX, apexY);
+      ctx.lineTo(base.x + off - halfW * 0.06, groundY);
+    } else {
+      ctx.moveTo(base.x + off + halfW * 0.06, groundY);
+      ctx.lineTo(apexX, apexY);
+      ctx.lineTo(apexX + halfW * 0.36, lerp(apexY, groundY, 0.52));
+      ctx.lineTo(rightX, groundY);
     }
-  } else { // sword-light seam through the gap
-    const top = project(e.x, e.h * 0.92, e.z), bot = project(e.x, 2, e.z);
-    if (top && bot) {
-      const g = ctx.createLinearGradient(top.x, top.y, bot.x, bot.y);
-      g.addColorStop(0, 'rgba(255,246,214,0)'); g.addColorStop(0.5, 'rgba(255,246,214,0.95)'); g.addColorStop(1, 'rgba(215,168,73,0)');
-      ctx.fillStyle = g; const wdt = Math.max(3, top.s * 5 * open);
-      ctx.fillRect(top.x - wdt / 2, top.y, wdt, bot.y - top.y);
-    }
-  }
-}
-function drawRing(e) {
-  const c = project(e.x, e.y, e.z); if (!c) return;
-  const r = e.r * c.s;
-  ctx.strokeStyle = '#D7A849'; ctx.lineWidth = clamp(c.s * 1.5, 2, 13);
-  ctx.shadowColor = 'rgba(215,168,73,0.75)'; ctx.shadowBlur = clamp(c.s * 3, 0, 22);
-  ctx.beginPath(); ctx.arc(c.x, c.y, r, 0, 6.29); ctx.stroke(); ctx.shadowBlur = 0;
-  ctx.strokeStyle = 'rgba(200,50,30,0.85)'; ctx.lineWidth = clamp(c.s * 0.55, 1, 5);
-  ctx.beginPath(); ctx.arc(c.x, c.y, r * 0.86, 0, 6.29); ctx.stroke();
-  if (r > 26) text('剑', c.x, c.y - r - 8, clamp(r * 0.42, 14, 34), '#8a6a1f');
-}
-function drawBridge(e) {
-  const l = project(-58, 0, e.z), rgt = project(58, 0, e.z), top = project(0, 27, e.z);
-  if (!l || !rgt || !top) return;
-  ctx.strokeStyle = '#3d4c4e'; ctx.lineWidth = clamp(top.s * 3.2, 2, 20);
-  ctx.beginPath(); ctx.moveTo(l.x, l.y);
-  ctx.quadraticCurveTo(top.x, top.y - 26 * top.s, rgt.x, rgt.y); ctx.stroke();
-  ctx.lineWidth = clamp(top.s * 0.8, 1, 6);
-  for (let i = -4; i <= 4; i++) {
-    const a = project(i * 13, 0, e.z), b = project(i * 13, 24 - Math.abs(i) * 2.4, e.z);
-    if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
-  }
-}
-function drawSwordRider() {
-  const bob = Math.sin(S.t * 2.6) * 4;
-  const x = W / 2 + (P.x * 0.18) * 7, y = H * 0.68 + bob - P.pitch * 60;
-  ctx.save(); ctx.translate(x, y); ctx.rotate(P.bank * 0.85);
-  const tl = 120 + P.speed * 2.4;
-  for (const [col, wdt, dy] of [['rgba(32,42,43,0.30)', 15, 16], ['rgba(200,50,30,0.55)', 7, 20], ['rgba(215,168,73,0.5)', 4, 12]]) {
-    const g = ctx.createLinearGradient(0, 0, 0, tl);
-    g.addColorStop(0, col); g.addColorStop(1, 'rgba(239,233,218,0)');
-    ctx.fillStyle = g; ctx.beginPath();
-    ctx.moveTo(-wdt, dy); ctx.quadraticCurveTo(-wdt * 0.4 + Math.sin(S.t * 7) * 8, tl * 0.6, 0, tl);
-    ctx.quadraticCurveTo(wdt * 0.4, tl * 0.6, wdt, dy); ctx.closePath(); ctx.fill();
-  }
-  if (riderImg.complete && riderImg.naturalWidth) {
-    const h = 400, w = h * riderImg.naturalWidth / riderImg.naturalHeight;
-    ctx.drawImage(riderImg, -w / 2, -h * 0.72, w, h);
-  }
-  ctx.restore();
-  if (P.dash > 0) {
-    ctx.strokeStyle = 'rgba(32,42,43,0.35)'; ctx.lineWidth = 2;
-    for (let i = 0; i < 26; i++) {
-      const a = rnd() * 6.29, r0 = rr(240, 420);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, apexY, 0, groundY);
+    grad.addColorStop(0, '#3A4A4C'); grad.addColorStop(0.55, INK); grad.addColorStop(1, '#141D1E');
+    ctx.fillStyle = grad; ctx.fill();
+    // Ink-wash facet strokes.
+    ctx.strokeStyle = 'rgba(239,233,218,0.16)';
+    ctx.lineWidth = Math.max(1, 2.2 * base.s);
+    for (let i = 1; i <= 3; i++) {
       ctx.beginPath();
-      ctx.moveTo(W / 2 + Math.cos(a) * r0, H / 2 + Math.sin(a) * r0 * 0.62);
-      ctx.lineTo(W / 2 + Math.cos(a) * (r0 + 90), H / 2 + Math.sin(a) * (r0 + 90) * 0.62);
+      ctx.moveTo(apexX, apexY + i * 4);
+      ctx.lineTo(lerp(apexX, side < 0 ? leftX : rightX, i / 3.4), lerp(apexY, groundY, 0.35 + i * 0.18));
       ctx.stroke();
     }
+    // Snow cap.
+    ctx.fillStyle = 'rgba(247,242,228,0.92)';
+    ctx.beginPath();
+    ctx.moveTo(apexX - halfW * 0.17, lerp(apexY, groundY, 0.2));
+    ctx.lineTo(apexX, apexY);
+    ctx.lineTo(apexX + halfW * 0.19, lerp(apexY, groundY, 0.23));
+    ctx.lineTo(apexX + halfW * 0.05, lerp(apexY, groundY, 0.3));
+    ctx.lineTo(apexX - halfW * 0.06, lerp(apexY, groundY, 0.27));
+    ctx.closePath(); ctx.fill();
+  }
+  if (e.kind === 'gate' && splitAmt === 0) {
+    // Golden crack down the face: this mountain can be split.
+    const pulse = 0.65 + Math.sin(S.t * 5) * 0.35;
+    ctx.strokeStyle = `rgba(215,168,73,${pulse})`;
+    ctx.lineWidth = Math.max(1.5, 4.5 * base.s);
+    ctx.shadowColor = GOLD; ctx.shadowBlur = 16 * base.s;
+    ctx.beginPath();
+    let cx = top.x, cy = top.y;
+    ctx.moveTo(cx, cy);
+    for (let i = 1; i <= 6; i++) {
+      cx += Math.sin(e.seed * 9 + i * 2.4) * halfW * 0.09;
+      cy = lerp(top.y, Math.min(H, base.y + 60 * base.s), i / 6);
+      ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+  if (splitAmt > 0 && splitAmt < 1) {
+    // Blade-light seam between the separating halves.
+    ctx.strokeStyle = `rgba(255,240,200,${1 - splitAmt})`;
+    ctx.lineWidth = 3 + (1 - splitAmt) * 9;
+    ctx.shadowColor = GOLD; ctx.shadowBlur = 30;
+    ctx.beginPath();
+    ctx.moveTo(base.x, top.y - 30);
+    ctx.lineTo(base.x + Math.sin(S.t * 30) * 6, Math.min(H, base.y + 80));
+    ctx.stroke();
+    ctx.shadowBlur = 0;
   }
 }
-function text(str, x, y, size, color = '#202A2B', align = 'center', weight = '') {
-  ctx.fillStyle = color; ctx.font = `${weight} ${size}px Georgia, "Songti SC", serif`;
-  ctx.textAlign = align; ctx.fillText(str, x, y);
+
+function drawBridge(e) {
+  const left = project(-150, e.y, e.z), right = project(150, e.y, e.z);
+  const mid = project(0, e.y, e.z);
+  const s = mid.s;
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = Math.max(1.5, 7 * s);
+  ctx.beginPath(); // arched deck
+  ctx.moveTo(left.x, left.y + 26 * s);
+  ctx.quadraticCurveTo(mid.x, mid.y - 30 * s, right.x, right.y + 26 * s);
+  ctx.stroke();
+  ctx.lineWidth = Math.max(1, 3 * s);
+  ctx.beginPath(); // lower chord
+  ctx.moveTo(left.x, left.y + 44 * s);
+  ctx.quadraticCurveTo(mid.x, mid.y + 58 * s, right.x, right.y + 44 * s);
+  ctx.stroke();
+  for (let i = -5; i <= 5; i++) { // posts + balusters
+    const p = project(i * 27, e.y, e.z);
+    const deckY = p.y - 30 * s * (1 - (i / 5.6) ** 2) + 6 * s;
+    ctx.beginPath();
+    ctx.moveTo(p.x, deckY);
+    ctx.lineTo(p.x, deckY + 52 * s);
+    ctx.stroke();
+    ctx.fillStyle = VERMILION;
+    ctx.beginPath(); ctx.arc(p.x, deckY - 7 * s, Math.max(1.4, 4.4 * s), 0, Math.PI * 2); ctx.fill();
+  }
 }
+
+function drawRing(e) {
+  const p = project(e.x, e.y, e.z);
+  const r = e.r * p.s;
+  if (r < 2 || p.x < -r * 2 || p.x > W + r * 2) return;
+  const next = S.entities.find(o => o.kind === 'ring' && !o.passed && o.z > S.dist);
+  const isNext = next === e;
+  ctx.save();
+  ctx.shadowColor = GOLD; ctx.shadowBlur = isNext ? 26 : 12;
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = Math.max(2, 3.4 * p.s);
+  ctx.beginPath(); ctx.ellipse(p.x, p.y, r * 0.82, r, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,238,196,0.95)';
+  ctx.lineWidth = Math.max(1, 1.2 * p.s);
+  ctx.beginPath(); ctx.ellipse(p.x, p.y, r * 0.82, r, 0, 0, Math.PI * 2); ctx.stroke();
+  // Rotating seal ticks around the ring.
+  ctx.strokeStyle = 'rgba(200,50,30,0.85)';
+  ctx.lineWidth = Math.max(1.5, 2.4 * p.s);
+  for (let i = 0; i < 4; i++) {
+    const a = S.t * 1.6 + i * Math.PI / 2;
+    ctx.beginPath();
+    ctx.moveTo(p.x + Math.cos(a) * r * 0.95, p.y + Math.sin(a) * r * 1.14);
+    ctx.lineTo(p.x + Math.cos(a) * r * 1.08, p.y + Math.sin(a) * r * 1.3);
+    ctx.stroke();
+  }
+  ctx.restore();
+  if (isNext && p.dz > 60) { // guide chevron toward the next ring
+    ctx.fillStyle = 'rgba(215,168,73,0.9)';
+    const bob = Math.sin(S.t * 6) * 4;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - r - 26 + bob);
+    ctx.lineTo(p.x - 11, p.y - r - 42 + bob);
+    ctx.lineTo(p.x + 11, p.y - r - 42 + bob);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawOrb(e) {
+  const p = project(e.x, e.y + Math.sin(S.t * 3 + e.z) * 1.6, e.z);
+  if (p.dz < 22) return;
+  const r = clamp(3.4 * p.s, 1.6, 26);
+  if (p.x < -40 || p.x > W + 40) return;
+  const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 3.2);
+  g.addColorStop(0, 'rgba(230,255,246,0.95)');
+  g.addColorStop(0.35, 'rgba(140,220,196,0.75)');
+  g.addColorStop(1, 'rgba(140,220,196,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(p.x, p.y, r * 3.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#EFFFF7';
+  ctx.beginPath(); ctx.arc(p.x, p.y, r * 0.55, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawRider() {
+  const bob = Math.sin(S.t * 2.6) * 7;
+  const lean = clamp(S.vx * 0.0035, -0.32, 0.32);
+  const cx = W / 2 + clamp(S.vx * 0.9, -70, 70);
+  const cy = H * 0.66 + bob - clamp(S.vy * 0.5, -34, 34);
+  // Sword-glow trail under the rider.
+  const trail = ctx.createLinearGradient(cx, cy + 40, cx - S.vx * 1.4, cy + 240);
+  trail.addColorStop(0, S.dashT > 0 ? 'rgba(255,224,150,0.85)' : 'rgba(215,168,73,0.45)');
+  trail.addColorStop(1, 'rgba(215,168,73,0)');
+  ctx.strokeStyle = trail;
+  ctx.lineWidth = S.dashT > 0 ? 13 : 7;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 46);
+  ctx.quadraticCurveTo(cx - S.vx * 0.7, cy + 140, cx - S.vx * 1.5, cy + 250);
+  ctx.stroke();
+  if (rider.complete && rider.naturalWidth) {
+    const hgt = S.dashT > 0 ? 330 : 308;
+    const wid = hgt * rider.naturalWidth / rider.naturalHeight;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(lean);
+    if (S.hurtT > 0 && Math.floor(S.t * 18) % 2 === 0) ctx.globalAlpha = 0.45;
+    ctx.shadowColor = 'rgba(32,42,43,0.35)'; ctx.shadowBlur = 18; ctx.shadowOffsetY = 10;
+    ctx.drawImage(rider, -wid / 2, -hgt / 2, wid, hgt);
+    ctx.restore();
+  }
+  if (S.slashT > 0) { // blade arc flash on dash / split
+    const a = S.slashT / 0.7;
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,244,205,${a})`;
+    ctx.lineWidth = 5 + a * 7;
+    ctx.shadowColor = GOLD; ctx.shadowBlur = 26;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 30, 190 + (1 - a) * 130, -2.5 + (1 - a) * 1.8, -0.6 + (1 - a) * 1.8);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawSpeedLines() {
+  if (S.dashT <= 0 && S.speed < 78) return;
+  const n = S.dashT > 0 ? 42 : 16;
+  ctx.strokeStyle = 'rgba(32,42,43,0.28)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + Math.sin(i * 37.7) * 0.2;
+    const r0 = 240 + ((S.t * 900 + i * 173) % 320);
+    const r1 = r0 + 60 + S.speed;
+    ctx.beginPath();
+    ctx.moveTo(W / 2 + Math.cos(a) * r0, H / 2 + Math.sin(a) * r0 * 0.62);
+    ctx.lineTo(W / 2 + Math.cos(a) * r1, H / 2 + Math.sin(a) * r1 * 0.62);
+    ctx.stroke();
+  }
+}
+
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(32,42,43,0.72)';
+  ctx.strokeStyle = 'rgba(215,168,73,0.65)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 10); ctx.fill(); ctx.stroke();
+}
+
 function drawHUD() {
-  const alt = Math.round(P.y * 14), spd = Math.round(P.speed * 3.6);
-  const hdg = String(Math.round(((72 + P.x * 0.8) % 360 + 360) % 360)).padStart(3, '0');
-  ctx.fillStyle = 'rgba(239,233,218,0.72)';
-  ctx.fillRect(24, 24, 196, 86); ctx.fillRect(W - 220, 24, 196, 86);
-  ctx.strokeStyle = 'rgba(32,42,43,0.5)'; ctx.lineWidth = 1.5;
-  ctx.strokeRect(24, 24, 196, 86); ctx.strokeRect(W - 220, 24, 196, 86);
-  text('ALT', 44, 58, 19, '#5d707c', 'left', 'bold');
-  text(`${alt} M`, 44, 98, 36, '#202A2B', 'left', 'bold');
-  text('SPD', W - 200, 58, 19, '#5d707c', 'left', 'bold');
-  text(`${spd} KM/H`, W - 200, 98, 36, '#202A2B', 'left', 'bold');
-  // compass strip
-  ctx.fillStyle = 'rgba(239,233,218,0.72)'; ctx.fillRect(W / 2 - 190, 24, 380, 52);
-  ctx.strokeRect(W / 2 - 190, 24, 380, 52);
-  for (let d = -40; d <= 40; d += 10) {
-    const x = W / 2 + d * 4.2 - (P.x * 0.8 % 10) * 4.2;
-    ctx.strokeStyle = '#5d707c'; ctx.beginPath();
-    ctx.moveTo(x, 62); ctx.lineTo(x, d % 30 === 0 ? 44 : 54); ctx.stroke();
+  ctx.textBaseline = 'middle';
+  // Flight instruments, top-left.
+  panel(22, 20, 228, 86);
+  ctx.fillStyle = GOLD; ctx.font = '700 15px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('ALT', 40, 44); ctx.fillText('SPD', 40, 80);
+  ctx.fillStyle = MIST; ctx.font = '800 27px system-ui, sans-serif';
+  ctx.fillText(`${Math.round(S.py * 9)} m`, 92, 44);
+  ctx.fillText(`${Math.round(S.speed * 3.6)} km/h`, 92, 80);
+  // Compass tape, top-center.
+  panel(W / 2 - 190, 20, 380, 64);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(W / 2 - 182, 38, 364, 42); ctx.clip();
+  ctx.font = '700 17px system-ui, sans-serif'; ctx.textAlign = 'center';
+  for (let d = -60; d <= 60; d += 15) {
+    const hdg = ((Math.round(S.heading / 15) * 15 + d) % 360 + 360) % 360;
+    const off = ((hdg - S.heading + 540) % 360) - 180;
+    const px = W / 2 + off * 3;
+    const label = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' }[hdg] || String(Math.round(hdg / 10)).padStart(2, '0');
+    ctx.fillStyle = hdg % 90 === 0 ? GOLD : MIST;
+    ctx.fillText(label, px, 54);
+    ctx.fillRect(px - 1, 66, 2, 8);
   }
-  text(`HDG ${hdg}°`, W / 2, 44, 21, '#202A2B', 'center', 'bold');
-  ctx.fillStyle = '#C8321E'; ctx.beginPath();
-  ctx.moveTo(W / 2 - 7, 76); ctx.lineTo(W / 2 + 7, 76); ctx.lineTo(W / 2, 88); ctx.closePath(); ctx.fill();
-  text(`SCORE ${Math.floor(S.score)}`, 28, H - 66, 24, '#202A2B', 'left', 'bold');
-  if (S.combo > 1) text(`RING COMBO x${S.combo}`, 28, H - 34, 19, '#8a6a1f', 'left', 'bold');
-  text(`RINGS ${S.rings} · SPLIT ${S.splits}`, W - 28, H - 66, 20, '#202A2B', 'right', 'bold');
-  // sword intent bar
-  const bw = 420, bx = W / 2 - bw / 2, by = H - 52;
-  text('剑 意 SWORD INTENT', W / 2, by - 12, 17, S.intent >= 100 ? '#C8321E' : '#5d707c', 'center', 'bold');
-  ctx.fillStyle = 'rgba(32,42,43,0.18)'; ctx.fillRect(bx, by, bw, 13);
-  const ig = ctx.createLinearGradient(bx, 0, bx + bw, 0);
-  ig.addColorStop(0, '#D7A849'); ig.addColorStop(1, S.intent >= 100 ? '#C8321E' : '#e8c877');
-  ctx.fillStyle = ig; ctx.fillRect(bx, by, bw * S.intent / 100, 13);
-  ctx.strokeStyle = '#202A2B'; ctx.strokeRect(bx, by, bw, 13);
-  if (S.msgT > 0) text(S.msg, W / 2, 150, 34, '#202A2B', 'center', 'bold');
-}
-function draw() {
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = '#EFE9DA'; ctx.fillRect(0, 0, cv.width, cv.height);
-  ctx.setTransform(scale, 0, 0, scale, ox + (rnd() - 0.5) * S.shake * scale, oy + (rnd() - 0.5) * S.shake * scale);
-  const sky = ctx.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, '#EFE9DA'); sky.addColorStop(0.52, '#e9dfc9'); sky.addColorStop(1, '#d8d2bd');
-  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
-  const hz = horizonY();
-  // cinnabar sun
-  const sg = ctx.createRadialGradient(W * 0.72, hz - 150, 8, W * 0.72, hz - 150, 230);
-  sg.addColorStop(0, 'rgba(200,50,30,0.9)'); sg.addColorStop(0.24, 'rgba(200,50,30,0.55)'); sg.addColorStop(1, 'rgba(200,50,30,0)');
-  ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(W * 0.72, hz - 150, 230, 0, 6.29); ctx.fill();
-  ctx.fillStyle = '#C8321E'; ctx.beginPath(); ctx.arc(W * 0.72, hz - 150, 54, 0, 6.29); ctx.fill();
-  // far ridge silhouettes
-  for (const [col, amp, off] of [['rgba(145,166,165,0.65)', 120, 0], ['rgba(77,100,104,0.55)', 80, 300]]) {
-    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(0, hz + 4);
-    for (let x = 0; x <= W; x += 46)
-      ctx.lineTo(x, hz - Math.abs(Math.sin((x + off + P.z * 0.14) * 0.006)) * amp - 14);
-    ctx.lineTo(W, hz + 4); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = VERMILION;
+  ctx.beginPath();
+  ctx.moveTo(W / 2, 82); ctx.lineTo(W / 2 - 8, 70); ctx.lineTo(W / 2 + 8, 70);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = GOLD; ctx.font = '700 13px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('HDG', W / 2 - 176, 32);
+  // Score, top-right.
+  panel(W - 250, 20, 228, 86);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = MIST; ctx.font = '800 30px system-ui, sans-serif';
+  ctx.fillText(String(S.score).padStart(6, '0'), W - 40, 46);
+  ctx.font = '700 16px system-ui, sans-serif';
+  ctx.fillStyle = S.combo >= 5 ? GOLD : 'rgba(247,242,228,0.8)';
+  ctx.fillText(`COMBO x${S.combo}   TIME ${Math.ceil(S.timeLeft)}s`, W - 40, 80);
+  // Sword intent bar, bottom-center.
+  const bw = 460, bx = W / 2 - bw / 2, by = H - 52;
+  panel(bx - 16, by - 26, bw + 32, 58);
+  ctx.textAlign = 'left'; ctx.fillStyle = GOLD; ctx.font = '800 14px system-ui, sans-serif';
+  ctx.fillText('SWORD INTENT', bx, by - 10);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = S.intent >= 100 ? VERMILION : MIST;
+  ctx.fillText(S.intent >= 100 ? 'FULL — SPACE!' : `${Math.floor(S.intent)}%`, bx + bw, by - 10);
+  ctx.fillStyle = 'rgba(247,242,228,0.22)';
+  ctx.beginPath(); ctx.roundRect(bx, by + 2, bw, 14, 7); ctx.fill();
+  const fillGrad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+  fillGrad.addColorStop(0, GOLD); fillGrad.addColorStop(1, VERMILION);
+  ctx.fillStyle = fillGrad;
+  if (S.intent > 0) {
+    ctx.beginPath(); ctx.roundRect(bx, by + 2, bw * S.intent / 100, 14, 7); ctx.fill();
   }
-  // water / cloud sea below
-  const wg = ctx.createLinearGradient(0, hz, 0, H);
-  wg.addColorStop(0, '#a9bcb8'); wg.addColorStop(1, '#5d7a7c');
-  ctx.fillStyle = wg; ctx.fillRect(0, hz, W, H - hz);
-  ctx.strokeStyle = 'rgba(239,233,218,0.5)'; ctx.lineWidth = 2;
-  for (let i = 0; i < 15; i++) {
-    const zz = ((i * 67 - P.z * 1.0) % 1000 + 1000) % 1000;
-    const a = project(-90, 0, P.z + zz), b = project(90, 0, P.z + zz);
-    if (a && b && a.y > hz) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+  // Centre message + popups.
+  if (S.messageT > 0) {
+    ctx.textAlign = 'center';
+    ctx.font = '800 30px system-ui, sans-serif';
+    ctx.fillStyle = `rgba(32,42,43,${clamp(S.messageT, 0, 1)})`;
+    ctx.fillText(S.message, W / 2 + 2, 128 + 2);
+    ctx.fillStyle = `rgba(200,50,30,${clamp(S.messageT, 0, 1)})`;
+    ctx.fillText(S.message, W / 2, 128);
   }
-  // entities far to near
-  const sorted = [...ents].sort((a, b) => b.z - a.z);
-  for (const e of sorted) {
-    if (e.z < P.z - 20 || e.z > P.z + 1250) continue;
-    if (e.type === 'peak') drawPeak(e);
-    else if (e.type === 'split') drawSplit(e);
-    else if (e.type === 'bridge') drawBridge(e);
-    else if (e.type === 'ring' && !e.done) drawRing(e);
-    else if (e.type === 'orb' && !e.done) {
-      const c = project(e.x, e.y + Math.sin(S.t * 4 + e.z) * 0.8, e.z);
-      if (c) { ctx.fillStyle = '#f5d67b'; ctx.shadowColor = 'rgba(215,168,73,0.9)';
-        ctx.shadowBlur = 14; ctx.beginPath(); ctx.arc(c.x, c.y, clamp(c.s * 1.5, 2, 11), 0, 6.29); ctx.fill(); ctx.shadowBlur = 0; }
-    }
-  }
-  for (const c of clouds) {
-    const p = project(c.x, c.y, c.z); if (!p || p.dz > 1100 || p.dz < 200) continue;
-    ctx.fillStyle = 'rgba(250,247,238,0.42)';
-    for (const [dx, dy, r] of [[0, 0, 1], [-0.7, 0.16, 0.7], [0.7, 0.14, 0.75]]) {
-      ctx.beginPath(); ctx.ellipse(p.x + dx * c.r * p.s, p.y + dy * c.r * p.s,
-        c.r * r * p.s, c.r * r * p.s * 0.36, 0, 0, 6.29); ctx.fill();
-    }
-  }
-  for (const p of parts) {
-    const q = project(p.x, p.y, p.z); if (!q) continue;
-    ctx.globalAlpha = clamp(p.life, 0, 1); ctx.fillStyle = p.color;
-    ctx.beginPath(); ctx.arc(q.x, q.y, clamp(p.r * q.s, 1, 9), 0, 6.29); ctx.fill();
+  ctx.textAlign = 'center';
+  for (const p of S.popups) {
+    ctx.font = `800 ${p.big ? 34 : 24}px system-ui, sans-serif`;
+    ctx.globalAlpha = clamp(1.5 - p.t, 0, 1);
+    ctx.fillStyle = INK; ctx.fillText(p.text, p.x + 2, p.y + 2);
+    ctx.fillStyle = p.color; ctx.fillText(p.text, p.x, p.y);
   }
   ctx.globalAlpha = 1;
-  if (!(P.inv > 0 && Math.floor(S.t * 13) % 2 && S.mode === 'play')) drawSwordRider();
-  if (S.flash > 0) { ctx.fillStyle = `rgba(200,50,30,${S.flash * 0.55})`; ctx.fillRect(0, 0, W, H); }
-  if (S.mode === 'play' || S.mode === 'pause') drawHUD();
-  if (S.mode === 'title') {
-    text('御 剑 夜 行', W / 2, 196, 88, '#202A2B', 'center', 'bold');
-    text('S W O R D F L I G H T', W / 2, 244, 25, '#5d707c', 'center', 'bold');
-    text('Thread the golden rings · graze the peaks · build Sword Intent', W / 2, 322, 23, '#3d4c4e');
-    text('At full intent, dash to split the cracked mountain in two', W / 2, 356, 23, '#8a6a1f');
-    text('Arrows / WASD / Mouse to steer · Space to dash · P to pause', W / 2, 422, 20, '#202A2B');
-    if (Math.floor(S.t * 2) % 2) text('Press Enter or click to fly', W / 2, 492, 26, '#C8321E', 'center', 'bold');
-    if (S.best) text(`Best ${S.best}`, W / 2, 544, 19, '#5d707c');
-  }
-  if (S.mode === 'pause') text('Paused — P to resume', W / 2, H / 2, 38, '#202A2B', 'center', 'bold');
-  document.getElementById('status').textContent =
-    `${S.mode} score ${Math.floor(S.score)} alt ${Math.round(P.y * 14)} spd ${Math.round(P.speed * 3.6)} intent ${Math.round(S.intent)}`;
 }
-let last = performance.now(), acc = 0;
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(239,233,218,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = VERMILION;
+  ctx.beginPath(); ctx.arc(W / 2, 208, 74, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = INK;
+  ctx.font = '900 84px Georgia, "Times New Roman", serif';
+  ctx.fillText('SWORDFLIGHT', W / 2, 222);
+  ctx.font = '700 25px system-ui, sans-serif';
+  ctx.fillStyle = '#44585A';
+  ctx.fillText('Ride the blade. Thread the golden rings. Split the mountain.', W / 2, 286);
+  panel(W / 2 - 340, 330, 680, 196);
+  ctx.fillStyle = MIST; ctx.font = '600 21px system-ui, sans-serif';
+  const lines = [
+    'Steer:  Arrow keys / WASD / mouse',
+    'SPACE:  dash — at full Sword Intent it splits cracked peaks',
+    'Skim mountains and thread rings to charge Sword Intent',
+    'Soft crashes only cost speed and combo. 120 seconds.',
+  ];
+  lines.forEach((line, i) => ctx.fillText(line, W / 2, 372 + i * 40));
+  const pulse = 0.72 + Math.sin(S.t * 4) * 0.28;
+  ctx.fillStyle = `rgba(200,50,30,${pulse})`;
+  ctx.font = '900 32px system-ui, sans-serif';
+  ctx.fillText('PRESS ENTER OR CLICK TO FLY', W / 2, 596);
+}
+
+function drawOver() {
+  ctx.fillStyle = 'rgba(32,42,43,0.62)';
+  ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 300, 150, 600, 420);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = GOLD; ctx.font = '900 52px Georgia, serif';
+  ctx.fillText('FLIGHT COMPLETE', W / 2, 222);
+  ctx.fillStyle = MIST; ctx.font = '800 64px system-ui, sans-serif';
+  ctx.fillText(String(S.score), W / 2, 300);
+  ctx.font = '600 22px system-ui, sans-serif';
+  const rows = [
+    `Rings threaded   ${S.rings}`,
+    `Mountains split   ${S.splits}`,
+    `Spirit orbs   ${S.orbs}`,
+    `Best combo   x${S.bestCombo}`,
+    `Distance   ${(S.dist / 1000).toFixed(2)} km`,
+  ];
+  rows.forEach((row, i) => ctx.fillText(row, W / 2, 362 + i * 36));
+  ctx.fillStyle = VERMILION; ctx.font = '900 26px system-ui, sans-serif';
+  ctx.fillText('PRESS R TO FLY AGAIN', W / 2, 606);
+}
+
+function render() {
+  ctx.save();
+  if (S.shake > 0) ctx.translate((rand() - 0.5) * S.shake, (rand() - 0.5) * S.shake);
+  // Paper sky with a warm wash and the vermilion sun.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, PAPER); sky.addColorStop(0.55, '#F3E7CE'); sky.addColorStop(1, '#E4D6B8');
+  ctx.fillStyle = sky; ctx.fillRect(-30, -30, W + 60, H + 60);
+  const sunX = W * 0.72 - S.px * 1.6, sunY = 168 + (46 - S.py) * 0.7;
+  const glow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 230);
+  glow.addColorStop(0, 'rgba(200,50,30,0.5)'); glow.addColorStop(1, 'rgba(200,50,30,0)');
+  ctx.fillStyle = glow; ctx.fillRect(sunX - 240, sunY - 240, 480, 480);
+  ctx.fillStyle = VERMILION;
+  ctx.beginPath(); ctx.arc(sunX, sunY, 62, 0, Math.PI * 2); ctx.fill();
+
+  ridge(430, 150, 'rgba(145,166,165,0.55)', 0.35, 1.7);  // far blue-grey range
+  ridge(520, 120, 'rgba(145,166,165,0.85)', 0.8, 4.2);
+  // Drifting mist bands.
+  ctx.fillStyle = 'rgba(247,242,228,0.5)';
+  for (let i = 0; i < 5; i++) {
+    const y = 360 + i * 62 + Math.sin(S.t * 0.4 + i * 2) * 8;
+    const x = ((i * 430 - S.dist * (2 + i)) % (W + 700) + W + 700) % (W + 700) - 350;
+    ctx.beginPath(); ctx.ellipse(x, y, 330, 20 + i * 4, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  ridge(660, 105, 'rgba(58,74,76,0.92)', 2.4, 8.9);      // near ink range
+  // Valley floor wash.
+  const floor = ctx.createLinearGradient(0, H * 0.72, 0, H);
+  floor.addColorStop(0, 'rgba(32,42,43,0)'); floor.addColorStop(1, 'rgba(32,42,43,0.55)');
+  ctx.fillStyle = floor; ctx.fillRect(-30, H * 0.72, W + 60, H * 0.28 + 30);
+
+  // World entities, far to near.
+  const visible = S.entities
+    .filter(e => e.z > S.dist + 24 && e.z < S.dist + 1250)
+    .sort((a, b) => b.z - a.z);
+  for (const e of visible) {
+    const fade = clamp(1 - (e.z - S.dist) / 1250, 0.25, 1);
+    ctx.globalAlpha = fade;
+    if (e.kind === 'peak') drawPeak(e);
+    else if (e.kind === 'gate') drawPeak(e, e.split);
+    else if (e.kind === 'bridge') drawBridge(e);
+    else if (e.kind === 'ring') drawRing(e);
+    else if (e.kind === 'orb') drawOrb(e);
+  }
+  ctx.globalAlpha = 1;
+
+  drawSpeedLines();
+  drawRider();
+
+  // Particles.
+  for (const p of S.particles) {
+    ctx.globalAlpha = clamp(1 - p.t / p.life, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (S.flash > 0) { ctx.fillStyle = `rgba(255,244,205,${S.flash * 0.55})`; ctx.fillRect(-30, -30, W + 60, H + 60); }
+  if (S.hurtT > 0.55) { ctx.fillStyle = `rgba(200,50,30,${(S.hurtT - 0.55) * 0.35})`; ctx.fillRect(-30, -30, W + 60, H + 60); }
+  ctx.restore();
+
+  if (S.mode === 'title') { drawHUD(); drawTitle(); }
+  else if (S.mode === 'over') { drawHUD(); drawOver(); }
+  else {
+    drawHUD();
+    if (S.mode === 'pause') {
+      ctx.fillStyle = 'rgba(32,42,43,0.5)'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center'; ctx.fillStyle = MIST;
+      ctx.font = '900 54px Georgia, serif';
+      ctx.fillText('PAUSED', W / 2, H / 2 - 10);
+      ctx.font = '600 22px system-ui, sans-serif';
+      ctx.fillText('Press P to resume', W / 2, H / 2 + 42);
+    }
+  }
+}
+
+// ----------------------------------------------------------------- input
+const KEYMAP = {
+  ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
+  ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down',
+};
+addEventListener('keydown', (ev) => {
+  if (KEYMAP[ev.code]) { keys.add(KEYMAP[ev.code]); ev.preventDefault(); }
+  if (ev.code === 'Space') { ev.preventDefault(); audio.start(); if (S.mode === 'play') tryDash(); else startGame(); }
+  if (ev.code === 'Enter' && S.mode !== 'play') startGame();
+  if (ev.code === 'KeyR' && S.mode !== 'title') startGame();
+  if (ev.code === 'KeyP') {
+    if (S.mode === 'play') S.mode = 'pause';
+    else if (S.mode === 'pause') S.mode = 'play';
+  }
+});
+addEventListener('keyup', (ev) => { if (KEYMAP[ev.code]) keys.delete(KEYMAP[ev.code]); });
+canvas.addEventListener('pointermove', (ev) => {
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = (ev.clientX - rect.left) / rect.width * W;
+  mouse.y = (ev.clientY - rect.top) / rect.height * H;
+  mouse.active = true;
+});
+canvas.addEventListener('pointerdown', () => {
+  audio.start();
+  if (S.mode === 'play') tryDash(); else startGame();
+});
+function startGame() { audio.start(); reset(); }
+document.getElementById('status').textContent =
+  'Swordflight: steer with arrow keys, WASD or mouse. Space dashes; at full sword intent it splits cracked mountains.';
+
+// ------------------------------------------------------- screenshot mode
+// ?shot=1..4 stages deterministic scenes for the entry screenshots.
+function stageShot(n) {
+  reset();
+  if (n === 1) { S.dist = 260; S.score = 1250; S.combo = 4; S.intent = 42; }
+  if (n === 2) { S.dist = 900; S.score = 4800; S.combo = 9; S.intent = 78; S.speed = 64; }
+  if (n === 3) { S.dist = 1600; S.score = 9200; S.combo = 14; S.intent = 100; S.dashT = 0.7; S.slashT = 0.5; S.speed = 112; say('SWORD INTENT FULL — SPACE TO DASH'); }
+  if (n === 4) {
+    S.dist = 2400; S.score = 15600; S.combo = 18; S.intent = 0; S.splits = 1;
+    S.dashT = 0.6; S.slashT = 0.65; S.flash = 0.4; S.speed = 116;
+    S.entities.push({ kind: 'gate', z: S.dist + 150, x: 0, h: 125, w: 82, split: 0.32, passed: true, seed: 3.3 });
+    burst(W / 2, H * 0.48, GOLD, 50, 460);
+    popup('MOUNTAIN SPLIT +900', GOLD, true);
+    say('THE MOUNTAIN OPENS');
+  }
+  S.spawnedTo = Math.max(S.spawnedTo, S.dist + 1500);
+  spawnAhead();
+  const staged = { 1: [1250, 4, 42], 2: [4800, 9, 78], 3: [9200, 14, 100], 4: [15600, 18, 0] }[n];
+  // Warm up a few seconds of autopilot so the frame is mid-action.
+  for (let i = 0; i < 150; i++) update(1 / 60);
+  [S.score, S.combo, S.intent] = staged;
+  S.hurtT = 0; S.timeLeft = 118;
+  if (n !== 4) S.popups = S.popups.filter(p => !p.text.includes('GRAZED'));
+  if (n === 3) { S.intent = 100; S.dashT = Math.max(S.dashT, 0.55); S.slashT = 0.5; say('SWORD INTENT FULL — SPACE TO DASH'); }
+  if (n === 4) {
+    const gate = S.entities.find(e => e.kind === 'gate' && e.split > 0);
+    if (gate) { gate.z = S.dist + 150; gate.split = 0.34; }
+    S.flash = Math.max(S.flash, 0.32); S.slashT = 0.6; S.dashT = Math.max(S.dashT, 0.5);
+    S.popups = [{ text: 'MOUNTAIN SPLIT +900', color: GOLD, big: true, t: 0.15, x: W / 2, y: H * 0.34 }];
+    say('THE MOUNTAIN OPENS');
+  }
+}
+if (shotMode) stageShot(clamp(parseInt(shotMode, 10) || 1, 1, 4));
+else { S.entities = []; S.spawnedTo = 0; spawnAhead(); }
+
+let last = performance.now();
 function frame(now) {
-  acc += Math.min(0.1, (now - last) / 1000); last = now;
-  while (acc >= 1 / 60) { update(1 / 60); acc -= 1 / 60; }
-  draw(); requestAnimationFrame(frame);
-}
-// screenshot staging: ?shot=1..4 flies a scripted line so dossier shots are real gameplay
-const shot = params.get('shot');
-if (shot) {
-  start();
-  const secs = +(params.get('secs') || { 1: 7, 2: 26, 3: 44, 4: 58 }[shot] || 7);
-  for (let i = 0; i < 60 * secs; i++) {
-    const next = ents.find(e => (e.type === 'ring' || e.type === 'split') && e.z > P.z + 8);
-    if (next) mouse = { x: W / 2 + (next.x / 92) * W, y: H / 2 - ((next.type === 'split' ? 30 : next.y) - 30) / 62 * H };
-    const sp = ents.find(e => e.type === 'split' && !e.done && e.z > P.z);
-    if (sp && sp.z - P.z < 320) { S.intent = 100; mouse = { x: W / 2 + (sp.x / 92) * W, y: H / 2 };
-      if (sp.z - P.z < 72) dash(); }
-    update(1 / 60);
-  }
-  S.msgT = 0;
+  const dt = clamp((now - last) / 1000, 0, 1 / 30);
+  last = now;
+  if (S.mode === 'title') { S.t += dt; S.dist += 14 * dt; spawnAhead(); }
+  else update(dt);
+  render();
+  requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
